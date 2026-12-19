@@ -14,7 +14,7 @@ import type { Frames } from './utils/frames';
 import { frames } from './utils/frames';
 import { intersects } from './utils/intersects';
 import { isSafariBrowser, isTouchDevice } from './utils/browser';
-import { on, off, simplifyEvent } from './utils/events';
+import { on, off, simplifyEvent, type ActivePointer } from './utils/events';
 import type { SelectAllSelectors } from './utils/selectAll';
 import { selectAll } from './utils/selectAll';
 import { matchesTrigger } from './utils/matchesTrigger';
@@ -59,6 +59,7 @@ export default class SelectionArea extends EventTarget<SelectionEvents> {
 
   // If a single click is being performed, it's a single-click until the user dragged the mouse
   private _singleClick = true;
+  private _activePointer?: ActivePointer;
   private _frame: Frames;
 
   // Required data for scrolling
@@ -168,29 +169,40 @@ export default class SelectionArea extends EventTarget<SelectionEvents> {
   }
 
   _onTapStart(evt: MouseEvent | TouchEvent, silent = false): void {
-    const { x, y, target } = simplifyEvent(evt);
+    const point = simplifyEvent(evt);
+    if (!point) return;
+
+    const { x, y, target, identifier } = point;
     const { document, startAreas, boundaries, features, behaviour } = this._options;
-    const targetBoundingClientRect = target.getBoundingClientRect();
 
     if (evt instanceof MouseEvent && !matchesTrigger(evt, behaviour.triggers)) {
       return;
     }
 
+    if (typeof this._activePointer === 'number') {
+      const stillDown = 'touches' in evt && Array.from(evt.touches).some((t) => t.identifier === this._activePointer);
+      if (stillDown && identifier !== this._activePointer) return;
+
+      // A previous release may have been lost, for example on a detached element.
+      if (!stillDown) this.cancel();
+    }
+
     // Find start-areas and boundaries
+    const targetBoundingClientRect = target.getBoundingClientRect();
     const resolvedStartAreas = selectAll(startAreas, document);
     const resolvedBoundaries = selectAll(boundaries, document);
 
     // Check in which container the user currently acts
-    this._targetElement = resolvedBoundaries.find((el) =>
+    const targetElement = resolvedBoundaries.find((el) =>
       intersects(el.getBoundingClientRect(), targetBoundingClientRect)
     );
 
     // Check if the area starts in one of the start areas / boundaries
     const evtPath = evt.composedPath();
     const targetStartArea = resolvedStartAreas.find((el) => evtPath.includes(el));
-    this._targetBoundary = resolvedBoundaries.find((el) => evtPath.includes(el));
+    const targetBoundary = resolvedBoundaries.find((el) => evtPath.includes(el));
 
-    if (!this._targetElement || !targetStartArea || !this._targetBoundary) {
+    if (!targetElement || !targetStartArea || !targetBoundary) {
       return;
     }
 
@@ -198,6 +210,11 @@ export default class SelectionArea extends EventTarget<SelectionEvents> {
       return;
     }
 
+    if (this._activePointer !== undefined) this.cancel();
+    this._targetElement = targetElement;
+    this._targetBoundary = targetBoundary;
+    const touch = 'touches' in evt || ('pointerType' in evt && evt.pointerType === 'touch');
+    this._activePointer = identifier ?? (touch ? 'touch' : 'mouse');
     this._areaLocation = { x1: x, y1: y, x2: 0, y2: 0 };
 
     // Lock scrolling in the target container
@@ -208,8 +225,8 @@ export default class SelectionArea extends EventTarget<SelectionEvents> {
     this._singleClick = true;
     this.clearSelection(false, true);
 
-    on(document, ['touchmove', 'mousemove'], this._delayedTapMove, { passive: false });
-    on(document, ['mouseup', 'touchcancel', 'touchend'], this._onTapStop);
+    on(document, touch ? 'touchmove' : 'mousemove', this._delayedTapMove, { passive: false });
+    on(document, touch ? ['touchcancel', 'touchend'] : 'mouseup', this._onTapStop);
     on(document, 'scroll', this._onScroll);
 
     if (features.deselectOnBlur) {
@@ -218,20 +235,21 @@ export default class SelectionArea extends EventTarget<SelectionEvents> {
     }
   }
 
-  _onSingleTap(evt: MouseEvent | TouchEvent): void {
+  _onSingleTap(evt: MouseEvent | TouchEvent, point = simplifyEvent(evt)): void {
+    if (!point) return;
+
     const {
       singleTap: { intersect },
       range
     } = this._options.features;
-    const e = simplifyEvent(evt);
     let target;
 
     if (intersect === 'native') {
-      target = e.target;
+      target = point.target;
     } else if (intersect === 'touch') {
       this.resolveSelectables();
 
-      const { x, y } = e;
+      const { x, y } = point;
       target = this._selectables.find((v) => {
         const { right, left, top, bottom } = v.getBoundingClientRect();
         return x < right && x > left && y < bottom && y > top;
@@ -302,7 +320,12 @@ export default class SelectionArea extends EventTarget<SelectionEvents> {
       behaviour: { startThreshold }
     } = this._options;
     const { x1, y1 } = this._areaLocation; // Coordinates of the first "tap"
-    const { x, y } = simplifyEvent(evt);
+    const point = simplifyEvent(evt, this._activePointer);
+    if (!point) return this._handleMoveEvent(evt);
+
+    // A touch PointerEvent passed to trigger() has no Touch.identifier until the first move.
+    if (this._activePointer === 'touch') this._activePointer = point.identifier;
+    const { x, y } = point;
 
     // Check the pixel threshold
     if (
@@ -315,11 +338,11 @@ export default class SelectionArea extends EventTarget<SelectionEvents> {
       off(document, ['mousemove', 'touchmove'], this._delayedTapMove, { passive: false });
 
       if (this._emitEvent('beforedrag', evt) === false) {
-        off(document, ['mouseup', 'touchcancel', 'touchend'], this._onTapStop);
+        this.cancel();
         return;
       }
 
-      on(document, ['mousemove', 'touchmove'], this._onTapMove, { passive: false });
+      on(document, this._activePointer === 'mouse' ? 'mousemove' : 'touchmove', this._onTapMove, { passive: false });
 
       // Make area element visible
       css(this._area, 'display', 'block');
@@ -412,7 +435,9 @@ export default class SelectionArea extends EventTarget<SelectionEvents> {
     const { speedDivider } = _options.behaviour.scrolling;
     const _targetElement = this._targetElement as Element;
 
-    const { x, y } = simplifyEvent(evt);
+    const point = simplifyEvent(evt, this._activePointer);
+    if (!point) return this._handleMoveEvent(evt);
+    const { x, y } = point;
     _areaLocation.x2 = x;
     _areaLocation.y2 = y;
 
@@ -607,6 +632,10 @@ export default class SelectionArea extends EventTarget<SelectionEvents> {
   }
 
   _onTapStop(evt: MouseEvent | TouchEvent | null, silent: boolean): void {
+    const point = evt && simplifyEvent(evt, this._activePointer);
+    if (evt && !point) return;
+    this._activePointer = undefined;
+
     const { document, features } = this._options;
     const { _singleClick } = this;
 
@@ -620,8 +649,8 @@ export default class SelectionArea extends EventTarget<SelectionEvents> {
     // Keep selection until the next time
     this._keepSelection();
 
-    if (evt && _singleClick && features.singleTap.allow) {
-      this._onSingleTap(evt);
+    if (evt && point && _singleClick && features.singleTap.allow) {
+      this._onSingleTap(evt, point);
     } else if (!_singleClick && !silent) {
       this._updateElementSelection();
       this._emitEvent('stop', evt);
