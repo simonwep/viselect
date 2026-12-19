@@ -26,6 +26,78 @@ test('emits the drag lifecycle and maintains the selected elements', async ({ se
   expect(await selection.isAreaMounted()).toBe(false);
 });
 
+test('keeps a drag on the touch that started it', async ({ selection }) => {
+  await selection.setup();
+  const result = await selection.run((instance) => {
+    const target = document.querySelector('#start-area')!;
+    const first = { target, identifier: 0, clientX: 40, clientY: 40 };
+    const other = { target: document.querySelector('.outside')!, identifier: 1, clientX: 60, clientY: 320 };
+    const events: string[] = [];
+    for (const name of ['beforestart', 'start', 'stop'] as const) {
+      instance.on(name, () => events.push(name));
+    }
+
+    const send = (type: string, changed: typeof first, touches: (typeof first)[]) =>
+      changed.target.dispatchEvent(
+        Object.assign(new Event(type, { bubbles: true, cancelable: true }), { changedTouches: [changed], touches })
+      );
+
+    send('touchstart', first, [first]);
+    send('touchstart', other, [first, other]);
+    other.clientY += 20;
+    send('touchmove', other, [other, first]);
+    const started = instance.getSelectionArea().isConnected;
+    first.clientX += 60;
+    send('touchmove', first, [other, first]);
+    other.clientY += 20;
+    send('touchmove', other, [other, first]);
+    send('touchend', other, [first]);
+    const dragging = instance.getSelectionArea().isConnected;
+    send('touchend', first, []);
+    return { started, dragging, area: instance.getAreaLocation(), events };
+  });
+
+  expect(result.started).toBe(false);
+  expect(result.dragging).toBe(true);
+  expect(result.area).toEqual({ x1: 40, y1: 40, x2: 100, y2: 40 });
+  expect(result.events).toEqual(['beforestart', 'start', 'stop']);
+  expect(await selection.isAreaMounted()).toBe(false);
+});
+
+test('uses the initiating touch for a tap even when another finger stays down', async ({ selection }) => {
+  await selection.setup();
+  const origin = await selection.run((instance) => {
+    const outside = { target: document.querySelector('.outside')!, identifier: 0, clientX: 60, clientY: 320 };
+    const tap = { target: document.querySelector('.selectable')!, identifier: 1, clientX: 60, clientY: 60 };
+    outside.target.dispatchEvent(
+      Object.assign(new Event('touchstart', { bubbles: true }), { changedTouches: [outside], touches: [outside] })
+    );
+
+    for (const type of ['touchstart', 'touchend']) {
+      const touches = type === 'touchstart' ? [outside, tap] : [outside];
+      tap.target.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { changedTouches: [tap], touches }));
+    }
+    return instance.getAreaLocation();
+  });
+
+  expect(origin).toMatchObject({ x1: 60, y1: 60 });
+  expect(await selection.selectedIndexes()).toEqual(['0']);
+});
+
+test('allows a mouse selection after losing touchend on a removed element', async ({ selection }) => {
+  await selection.setup();
+  await selection.items.nth(0).evaluate((target) => {
+    const touch = { target, identifier: 0, clientX: 60, clientY: 60 };
+    target.dispatchEvent(
+      Object.assign(new Event('touchstart', { bubbles: true }), { touches: [touch], changedTouches: [touch] })
+    );
+    target.remove();
+  });
+
+  await selection.items.nth(0).click();
+  expect(await selection.selectedIndexes()).toEqual(['1']);
+});
+
 test('allows beforestart and beforedrag handlers to cancel interaction', async ({ selection }) => {
   await selection.setup();
   await selection.run((instance) => instance.on('beforestart', () => false));

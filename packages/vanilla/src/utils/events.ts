@@ -49,17 +49,25 @@ export const on = eventListener('addEventListener');
  */
 export const off = eventListener('removeEventListener');
 
+export type ActivePointer = number | 'mouse' | 'touch';
+
+const eventPoint = (evt: MouseEvent | TouchEvent, pointer?: ActivePointer) => {
+  if (!('touches' in evt)) return evt;
+  if (typeof pointer !== 'number') return evt.changedTouches?.[0] ?? evt.touches[0];
+  return Array.from(evt.changedTouches ?? evt.touches).find((touch) => touch.identifier === pointer);
+};
+
 /**
- * Simplifies a touch / mouse-event
- * @param evt
+ * Use the changed contact, even if another finger is first in the active touch list.
  */
-export const simplifyEvent = (
-  evt: any
-): {
-  target: HTMLElement;
-  x: number;
-  y: number;
-} => {
-  const { clientX, clientY, target } = evt.touches?.[0] ?? evt;
-  return { x: clientX, y: clientY, target };
+export const simplifyEvent = (evt: MouseEvent | TouchEvent, pointer?: ActivePointer) => {
+  const point = eventPoint(evt, pointer);
+  if (!point) return;
+
+  return {
+    x: point.clientX,
+    y: point.clientY,
+    target: point.target as HTMLElement,
+    identifier: 'identifier' in point ? point.identifier : undefined
+  };
 };
